@@ -1,0 +1,650 @@
+diff --git a/x-pack/plugin/inference/src/main/java/org/elasticsearch/xpack/inference/services/custom/CustomModel.java b/x-pack/plugin/inference/src/main/java/org/elasticsearch/xpack/inference/services/custom/CustomModel.java
+index 7c00b0a2..78f53d4e 100644
+--- a/x-pack/plugin/inference/src/main/java/org/elasticsearch/xpack/inference/services/custom/CustomModel.java
++++ b/x-pack/plugin/inference/src/main/java/org/elasticsearch/xpack/inference/services/custom/CustomModel.java
+@@ -8,6 +8,7 @@
+ package org.elasticsearch.xpack.inference.services.custom;
+ 
+ import org.elasticsearch.core.Nullable;
++import org.elasticsearch.inference.ChunkingSettings;
+ import org.elasticsearch.inference.Model;
+ import org.elasticsearch.inference.ModelConfigurations;
+ import org.elasticsearch.inference.ModelSecrets;
+@@ -38,6 +39,7 @@ public class CustomModel extends Model {
+         String service,
+         Map<String, Object> serviceSettings,
+         Map<String, Object> taskSettings,
++        @Nullable ChunkingSettings chunkingSettings,
+         @Nullable Map<String, Object> secrets,
+         ConfigurationParseContext context
+     ) {
+@@ -47,6 +49,7 @@ public class CustomModel extends Model {
+             service,
+             CustomServiceSettings.fromMap(serviceSettings, context, taskType, inferenceId),
+             CustomTaskSettings.fromMap(taskSettings),
++            chunkingSettings,
+             CustomSecretSettings.fromMap(secrets)
+         );
+     }
+@@ -67,6 +70,22 @@ public class CustomModel extends Model {
+         );
+     }
+ 
++    CustomModel(
++        String inferenceId,
++        TaskType taskType,
++        String service,
++        CustomServiceSettings serviceSettings,
++        CustomTaskSettings taskSettings,
++        @Nullable ChunkingSettings chunkingSettings,
++        @Nullable CustomSecretSettings secretSettings
++    ) {
++        this(
++            new ModelConfigurations(inferenceId, taskType, service, serviceSettings, taskSettings, chunkingSettings),
++            new ModelSecrets(secretSettings),
++            serviceSettings
++        );
++    }
++
+     protected CustomModel(CustomModel model, TaskSettings taskSettings) {
+         super(model, taskSettings);
+         rateLimitServiceSettings = model.rateLimitServiceSettings();
+diff --git a/x-pack/plugin/inference/src/main/java/org/elasticsearch/xpack/inference/services/custom/CustomService.java b/x-pack/plugin/inference/src/main/java/org/elasticsearch/xpack/inference/services/custom/CustomService.java
+index 8f1f832e..8346cf81 100644
+--- a/x-pack/plugin/inference/src/main/java/org/elasticsearch/xpack/inference/services/custom/CustomService.java
++++ b/x-pack/plugin/inference/src/main/java/org/elasticsearch/xpack/inference/services/custom/CustomService.java
+@@ -17,6 +17,7 @@ import org.elasticsearch.core.Nullable;
+ import org.elasticsearch.core.Strings;
+ import org.elasticsearch.core.TimeValue;
+ import org.elasticsearch.inference.ChunkedInference;
++import org.elasticsearch.inference.ChunkingSettings;
+ import org.elasticsearch.inference.InferenceServiceConfiguration;
+ import org.elasticsearch.inference.InferenceServiceResults;
+ import org.elasticsearch.inference.InputType;
+@@ -27,6 +28,8 @@ import org.elasticsearch.inference.SettingsConfiguration;
+ import org.elasticsearch.inference.SimilarityMeasure;
+ import org.elasticsearch.inference.TaskType;
+ import org.elasticsearch.rest.RestStatus;
++import org.elasticsearch.xpack.inference.chunking.ChunkingSettingsBuilder;
++import org.elasticsearch.xpack.inference.chunking.EmbeddingRequestChunker;
+ import org.elasticsearch.xpack.inference.external.action.SenderExecutableAction;
+ import org.elasticsearch.xpack.inference.external.http.sender.EmbeddingsInput;
+ import org.elasticsearch.xpack.inference.external.http.sender.HttpRequestSender;
+@@ -45,6 +48,7 @@ import java.util.Map;
+ import static org.elasticsearch.inference.TaskType.unsupportedTaskTypeErrorMsg;
+ import static org.elasticsearch.xpack.inference.external.action.ActionUtils.constructFailedToSendRequestMessage;
+ import static org.elasticsearch.xpack.inference.services.ServiceUtils.createInvalidModelException;
++import static org.elasticsearch.xpack.inference.services.ServiceUtils.removeFromMap;
+ import static org.elasticsearch.xpack.inference.services.ServiceUtils.removeFromMapOrDefaultEmpty;
+ import static org.elasticsearch.xpack.inference.services.ServiceUtils.removeFromMapOrThrowIfNull;
+ import static org.elasticsearch.xpack.inference.services.ServiceUtils.throwIfNotEmptyMap;
+@@ -53,6 +57,7 @@ import static org.elasticsearch.xpack.inference.services.ServiceUtils.throwUnsup
+ public class CustomService extends SenderService {
+     public static final String NAME = "custom";
+     private static final String SERVICE_NAME = "Custom";
++    static final int EMBEDDING_MAX_BATCH_SIZE = 50;
+ 
+     private static final EnumSet<TaskType> supportedTaskTypes = EnumSet.of(
+         TaskType.TEXT_EMBEDDING,
+@@ -81,11 +86,19 @@ public class CustomService extends SenderService {
+             Map<String, Object> serviceSettingsMap = removeFromMapOrThrowIfNull(config, ModelConfigurations.SERVICE_SETTINGS);
+             Map<String, Object> taskSettingsMap = removeFromMapOrDefaultEmpty(config, ModelConfigurations.TASK_SETTINGS);
+ 
++            ChunkingSettings chunkingSettings = null;
++            if (TaskType.TEXT_EMBEDDING.equals(taskType) || TaskType.SPARSE_EMBEDDING.equals(taskType)) {
++                chunkingSettings = ChunkingSettingsBuilder.fromMap(
++                    removeFromMapOrDefaultEmpty(config, ModelConfigurations.CHUNKING_SETTINGS)
++                );
++            }
++
+             CustomModel model = createModel(
+                 inferenceEntityId,
+                 taskType,
+                 serviceSettingsMap,
+                 taskSettingsMap,
++                chunkingSettings,
+                 serviceSettingsMap,
+                 ConfigurationParseContext.REQUEST
+             );
+@@ -125,6 +138,7 @@ public class CustomService extends SenderService {
+         TaskType taskType,
+         Map<String, Object> serviceSettings,
+         Map<String, Object> taskSettings,
++        @Nullable ChunkingSettings chunkingSettings,
+         @Nullable Map<String, Object> secretSettings
+     ) {
+         return createModel(
+@@ -132,6 +146,7 @@ public class CustomService extends SenderService {
+             taskType,
+             serviceSettings,
+             taskSettings,
++            chunkingSettings,
+             secretSettings,
+             ConfigurationParseContext.PERSISTENT
+         );
+@@ -142,13 +157,14 @@ public class CustomService extends SenderService {
+         TaskType taskType,
+         Map<String, Object> serviceSettings,
+         Map<String, Object> taskSettings,
++        @Nullable ChunkingSettings chunkingSettings,
+         @Nullable Map<String, Object> secretSettings,
+         ConfigurationParseContext context
+     ) {
+         if (supportedTaskTypes.contains(taskType) == false) {
+             throw new ElasticsearchStatusException(unsupportedTaskTypeErrorMsg(taskType, NAME), RestStatus.BAD_REQUEST);
+         }
+-        return new CustomModel(inferenceEntityId, taskType, NAME, serviceSettings, taskSettings, secretSettings, context);
++        return new CustomModel(inferenceEntityId, taskType, NAME, serviceSettings, taskSettings, chunkingSettings, secretSettings, context);
+     }
+ 
+     @Override
+@@ -162,7 +178,19 @@ public class CustomService extends SenderService {
+         Map<String, Object> taskSettingsMap = removeFromMapOrThrowIfNull(config, ModelConfigurations.TASK_SETTINGS);
+         Map<String, Object> secretSettingsMap = removeFromMapOrThrowIfNull(secrets, ModelSecrets.SECRET_SETTINGS);
+ 
+-        return createModelWithoutLoggingDeprecations(inferenceEntityId, taskType, serviceSettingsMap, taskSettingsMap, secretSettingsMap);
++        ChunkingSettings chunkingSettings = null;
++        if (TaskType.TEXT_EMBEDDING.equals(taskType) || TaskType.SPARSE_EMBEDDING.equals(taskType)) {
++            chunkingSettings = ChunkingSettingsBuilder.fromMap(removeFromMap(config, ModelConfigurations.CHUNKING_SETTINGS));
++        }
++
++        return createModelWithoutLoggingDeprecations(
++            inferenceEntityId,
++            taskType,
++            serviceSettingsMap,
++            taskSettingsMap,
++            chunkingSettings,
++            secretSettingsMap
++        );
+     }
+ 
+     @Override
+@@ -170,7 +198,19 @@ public class CustomService extends SenderService {
+         Map<String, Object> serviceSettingsMap = removeFromMapOrThrowIfNull(config, ModelConfigurations.SERVICE_SETTINGS);
+         Map<String, Object> taskSettingsMap = removeFromMapOrThrowIfNull(config, ModelConfigurations.TASK_SETTINGS);
+ 
+-        return createModelWithoutLoggingDeprecations(inferenceEntityId, taskType, serviceSettingsMap, taskSettingsMap, null);
++        ChunkingSettings chunkingSettings = null;
++        if (TaskType.TEXT_EMBEDDING.equals(taskType) || TaskType.SPARSE_EMBEDDING.equals(taskType)) {
++            chunkingSettings = ChunkingSettingsBuilder.fromMap(removeFromMap(config, ModelConfigurations.CHUNKING_SETTINGS));
++        }
++
++        return createModelWithoutLoggingDeprecations(
++            inferenceEntityId,
++            taskType,
++            serviceSettingsMap,
++            taskSettingsMap,
++            chunkingSettings,
++            null
++        );
+     }
+ 
+     @Override
+@@ -211,7 +251,26 @@ public class CustomService extends SenderService {
+         TimeValue timeout,
+         ActionListener<List<ChunkedInference>> listener
+     ) {
+-        listener.onFailure(new ElasticsearchStatusException("Chunking not supported by the {} service", RestStatus.BAD_REQUEST, NAME));
++        if (model instanceof CustomModel == false) {
++            listener.onFailure(createInvalidModelException(model));
++            return;
++        }
++
++        CustomModel customModel = (CustomModel) model;
++        var overriddenModel = CustomModel.of(customModel, taskSettings);
++
++        List<EmbeddingRequestChunker.BatchRequestAndListener> batchedRequests = new EmbeddingRequestChunker<>(
++            inputs.getInputs(),
++            EMBEDDING_MAX_BATCH_SIZE,
++            overriddenModel.getConfigurations().getChunkingSettings()
++        ).batchRequestsWithListeners(listener);
++
++        for (var request : batchedRequests) {
++            var failedToSendRequestErrorMessage = constructFailedToSendRequestMessage(SERVICE_NAME);
++            var manager = CustomRequestManager.of(overriddenModel, getServiceComponents().threadPool());
++            var action = new SenderExecutableAction(getSender(), manager, failedToSendRequestErrorMessage);
++            action.execute(EmbeddingsInput.fromStrings(request.batch().inputs().get(), inputType), timeout, request.listener());
++        }
+     }
+ 
+     @Override
+diff --git a/x-pack/plugin/inference/src/test/java/org/elasticsearch/xpack/inference/services/custom/CustomModelTests.java b/x-pack/plugin/inference/src/test/java/org/elasticsearch/xpack/inference/services/custom/CustomModelTests.java
+index d98cb3d9..67b68411 100644
+--- a/x-pack/plugin/inference/src/test/java/org/elasticsearch/xpack/inference/services/custom/CustomModelTests.java
++++ b/x-pack/plugin/inference/src/test/java/org/elasticsearch/xpack/inference/services/custom/CustomModelTests.java
+@@ -79,7 +79,7 @@ public class CustomModelTests extends ESTestCase {
+         Map<String, Object> taskSettings,
+         @Nullable Map<String, Object> secrets
+     ) {
+-        return new CustomModel(inferenceId, taskType, CustomService.NAME, serviceSettings, taskSettings, secrets, null);
++        return new CustomModel(inferenceId, taskType, CustomService.NAME, serviceSettings, taskSettings, null, secrets, null);
+     }
+ 
+     public static CustomModel createModel(
+diff --git a/x-pack/plugin/inference/src/test/java/org/elasticsearch/xpack/inference/services/custom/CustomServiceTests.java b/x-pack/plugin/inference/src/test/java/org/elasticsearch/xpack/inference/services/custom/CustomServiceTests.java
+index dedc0d0e..6162d317 100644
+--- a/x-pack/plugin/inference/src/test/java/org/elasticsearch/xpack/inference/services/custom/CustomServiceTests.java
++++ b/x-pack/plugin/inference/src/test/java/org/elasticsearch/xpack/inference/services/custom/CustomServiceTests.java
+@@ -13,6 +13,8 @@ import org.elasticsearch.common.Strings;
+ import org.elasticsearch.common.settings.SecureString;
+ import org.elasticsearch.core.Nullable;
+ import org.elasticsearch.index.mapper.vectors.DenseVectorFieldMapper;
++import org.elasticsearch.inference.ChunkInferenceInput;
++import org.elasticsearch.inference.ChunkedInference;
+ import org.elasticsearch.inference.InferenceServiceResults;
+ import org.elasticsearch.inference.InputType;
+ import org.elasticsearch.inference.Model;
+@@ -23,9 +25,12 @@ import org.elasticsearch.test.http.MockResponse;
+ import org.elasticsearch.threadpool.ThreadPool;
+ import org.elasticsearch.xpack.core.inference.action.InferenceAction;
+ import org.elasticsearch.xpack.core.inference.results.ChatCompletionResults;
++import org.elasticsearch.xpack.core.inference.results.ChunkedInferenceEmbedding;
+ import org.elasticsearch.xpack.core.inference.results.RankedDocsResults;
+ import org.elasticsearch.xpack.core.inference.results.SparseEmbeddingResults;
+ import org.elasticsearch.xpack.core.inference.results.TextEmbeddingFloatResults;
++import org.elasticsearch.xpack.inference.chunking.ChunkingSettingsBuilder;
++import org.elasticsearch.xpack.inference.chunking.WordBoundaryChunkingSettings;
+ import org.elasticsearch.xpack.inference.external.http.HttpClientManager;
+ import org.elasticsearch.xpack.inference.external.http.sender.HttpRequestSenderTests;
+ import org.elasticsearch.xpack.inference.services.AbstractInferenceServiceTests;
+@@ -39,6 +44,7 @@ import org.elasticsearch.xpack.inference.services.custom.response.TextEmbeddingR
+ import org.elasticsearch.xpack.inference.services.settings.RateLimitSettings;
+ 
+ import java.io.IOException;
++import java.util.Arrays;
+ import java.util.EnumSet;
+ import java.util.HashMap;
+ import java.util.List;
+@@ -52,6 +58,7 @@ import static org.elasticsearch.xpack.inference.services.custom.response.RerankR
+ import static org.elasticsearch.xpack.inference.services.custom.response.RerankResponseParser.RERANK_PARSER_SCORE;
+ import static org.elasticsearch.xpack.inference.services.custom.response.SparseEmbeddingResponseParser.SPARSE_EMBEDDING_TOKEN_PATH;
+ import static org.elasticsearch.xpack.inference.services.custom.response.SparseEmbeddingResponseParser.SPARSE_EMBEDDING_WEIGHT_PATH;
++import static org.hamcrest.Matchers.hasSize;
+ import static org.hamcrest.Matchers.instanceOf;
+ import static org.hamcrest.Matchers.is;
+ 
+@@ -572,4 +579,384 @@ public class CustomServiceTests extends AbstractInferenceServiceTests {
+             );
+         }
+     }
++
++    public void testChunkedInfer_EmptyInput() throws IOException {
++        try (var service = createService(threadPool, clientManager)) {
++            String responseJson = """
++                {
++                  "object": "list",
++                  "data": [
++                      {
++                          "object": "embedding",
++                          "index": 0,
++                          "embedding": [
++                              0.123,
++                              -0.123
++                          ]
++                      }
++                  ]
++                }
++                """;
++
++            webServer.enqueue(new MockResponse().setResponseCode(200).setBody(responseJson));
++
++            var model = createInternalEmbeddingModel(new TextEmbeddingResponseParser("$.data[*].embedding"), getUrl(webServer));
++
++            PlainActionFuture<List<ChunkedInference>> listener = new PlainActionFuture<>();
++            service.chunkedInfer(
++                model,
++                List.of(new ChunkInferenceInput("")),
++                new HashMap<>(),
++                InputType.INTERNAL_INGEST,
++                InferenceAction.Request.DEFAULT_TIMEOUT,
++                listener
++            );
++
++            var results = listener.actionGet(TIMEOUT);
++            assertThat(results, hasSize(1));
++            assertThat(results.get(0), instanceOf(ChunkedInferenceEmbedding.class));
++        }
++    }
++
++    public void testChunkedInfer_SingleShortInput() throws IOException {
++        try (var service = createService(threadPool, clientManager)) {
++            String responseJson = """
++                {
++                  "object": "list",
++                  "data": [
++                      {
++                          "object": "embedding",
++                          "index": 0,
++                          "embedding": [
++                              0.123,
++                              -0.123
++                          ]
++                      }
++                  ]
++                }
++                """;
++
++            webServer.enqueue(new MockResponse().setResponseCode(200).setBody(responseJson));
++
++            var model = createInternalEmbeddingModel(new TextEmbeddingResponseParser("$.data[*].embedding"), getUrl(webServer));
++
++            PlainActionFuture<List<ChunkedInference>> listener = new PlainActionFuture<>();
++            service.chunkedInfer(
++                model,
++                List.of(new ChunkInferenceInput("short text")),
++                new HashMap<>(),
++                InputType.INTERNAL_INGEST,
++                InferenceAction.Request.DEFAULT_TIMEOUT,
++                listener
++            );
++
++            var results = listener.actionGet(TIMEOUT);
++            assertThat(results, hasSize(1));
++            assertThat(results.get(0), instanceOf(ChunkedInferenceEmbedding.class));
++
++            var embeddingResult = (ChunkedInferenceEmbedding) results.get(0);
++            assertThat(embeddingResult.chunks(), hasSize(1));
++            assertEquals(new ChunkedInference.TextOffset(0, 10), embeddingResult.chunks().get(0).offset());
++            assertThat(embeddingResult.chunks().get(0).embedding(), instanceOf(TextEmbeddingFloatResults.Embedding.class));
++            assertTrue(
++                Arrays.equals(
++                    new float[] { 0.123f, -0.123f },
++                    ((TextEmbeddingFloatResults.Embedding) embeddingResult.chunks().get(0).embedding()).values()
++                )
++            );
++        }
++    }
++
++    public void testChunkedInfer_MultipleInputs() throws IOException {
++        try (var service = createService(threadPool, clientManager)) {
++            String responseJson = """
++                {
++                  "object": "list",
++                  "data": [
++                      {
++                          "object": "embedding",
++                          "index": 0,
++                          "embedding": [
++                              0.1,
++                              -0.1
++                          ]
++                      },
++                      {
++                          "object": "embedding",
++                          "index": 1,
++                          "embedding": [
++                              0.2,
++                              -0.2
++                          ]
++                      }
++                  ]
++                }
++                """;
++
++            webServer.enqueue(new MockResponse().setResponseCode(200).setBody(responseJson));
++
++            var model = createInternalEmbeddingModel(new TextEmbeddingResponseParser("$.data[*].embedding"), getUrl(webServer));
++
++            PlainActionFuture<List<ChunkedInference>> listener = new PlainActionFuture<>();
++            service.chunkedInfer(
++                model,
++                List.of(new ChunkInferenceInput("first"), new ChunkInferenceInput("second")),
++                new HashMap<>(),
++                InputType.INTERNAL_INGEST,
++                InferenceAction.Request.DEFAULT_TIMEOUT,
++                listener
++            );
++
++            var results = listener.actionGet(TIMEOUT);
++            assertThat(results, hasSize(2));
++
++            {
++                assertThat(results.get(0), instanceOf(ChunkedInferenceEmbedding.class));
++                var chunk0 = (ChunkedInferenceEmbedding) results.get(0);
++                assertThat(chunk0.chunks(), hasSize(1));
++                assertEquals(new ChunkedInference.TextOffset(0, 5), chunk0.chunks().get(0).offset());
++                assertTrue(
++                    Arrays.equals(
++                        new float[] { 0.1f, -0.1f },
++                        ((TextEmbeddingFloatResults.Embedding) chunk0.chunks().get(0).embedding()).values()
++                    )
++                );
++            }
++            {
++                assertThat(results.get(1), instanceOf(ChunkedInferenceEmbedding.class));
++                var chunk1 = (ChunkedInferenceEmbedding) results.get(1);
++                assertThat(chunk1.chunks(), hasSize(1));
++                assertEquals(new ChunkedInference.TextOffset(0, 6), chunk1.chunks().get(0).offset());
++                assertTrue(
++                    Arrays.equals(
++                        new float[] { 0.2f, -0.2f },
++                        ((TextEmbeddingFloatResults.Embedding) chunk1.chunks().get(0).embedding()).values()
++                    )
++                );
++            }
++        }
++    }
++
++    public void testChunkedInfer_WithChunkingSettings() throws IOException {
++        try (var service = createService(threadPool, clientManager)) {
++            String responseJson = """
++                {
++                  "object": "list",
++                  "data": [
++                      {
++                          "object": "embedding",
++                          "index": 0,
++                          "embedding": [
++                              0.5,
++                              -0.5
++                          ]
++                      }
++                  ]
++                }
++                """;
++
++            webServer.enqueue(new MockResponse().setResponseCode(200).setBody(responseJson));
++
++            var chunkingSettings = ChunkingSettingsBuilder.DEFAULT_SETTINGS;
++            var model = new CustomModel(
++                "inference_id",
++                TaskType.TEXT_EMBEDDING,
++                CustomService.NAME,
++                new CustomServiceSettings(
++                    new CustomServiceSettings.TextEmbeddingSettings(
++                        SimilarityMeasure.DOT_PRODUCT,
++                        123,
++                        456,
++                        DenseVectorFieldMapper.ElementType.FLOAT
++                    ),
++                    getUrl(webServer),
++                    Map.of("key", "value"),
++                    QueryParameters.EMPTY,
++                    "\"input\":\"${input}\"",
++                    new TextEmbeddingResponseParser("$.data[*].embedding"),
++                    new RateLimitSettings(10_000)
++                ),
++                new CustomTaskSettings(Map.of("key", "test_value")),
++                chunkingSettings,
++                new CustomSecretSettings(Map.of("test_key", new SecureString("test_value".toCharArray())))
++            );
++
++            PlainActionFuture<List<ChunkedInference>> listener = new PlainActionFuture<>();
++            service.chunkedInfer(
++                model,
++                List.of(new ChunkInferenceInput("short")),
++                new HashMap<>(),
++                InputType.INTERNAL_INGEST,
++                InferenceAction.Request.DEFAULT_TIMEOUT,
++                listener
++            );
++
++            var results = listener.actionGet(TIMEOUT);
++            assertThat(results, hasSize(1));
++            assertThat(results.get(0), instanceOf(ChunkedInferenceEmbedding.class));
++
++            var embeddingResult = (ChunkedInferenceEmbedding) results.get(0);
++            assertThat(embeddingResult.chunks(), hasSize(1));
++            assertEquals(new ChunkedInference.TextOffset(0, 5), embeddingResult.chunks().get(0).offset());
++        }
++    }
++
++    public void testChunkedInfer_ExactBoundaryLength() throws IOException {
++        // Use a word boundary chunker with 5 words per chunk.
++        // Input is exactly 5 words, so it should produce a single chunk.
++        try (var service = createService(threadPool, clientManager)) {
++            String responseJson = """
++                {
++                  "object": "list",
++                  "data": [
++                      {
++                          "object": "embedding",
++                          "index": 0,
++                          "embedding": [
++                              0.42,
++                              -0.42
++                          ]
++                      }
++                  ]
++                }
++                """;
++
++            webServer.enqueue(new MockResponse().setResponseCode(200).setBody(responseJson));
++
++            var chunkingSettings = new WordBoundaryChunkingSettings(5, 1);
++            String input = "one two three four five";
++            var model = new CustomModel(
++                "inference_id",
++                TaskType.TEXT_EMBEDDING,
++                CustomService.NAME,
++                new CustomServiceSettings(
++                    new CustomServiceSettings.TextEmbeddingSettings(
++                        SimilarityMeasure.DOT_PRODUCT,
++                        123,
++                        456,
++                        DenseVectorFieldMapper.ElementType.FLOAT
++                    ),
++                    getUrl(webServer),
++                    Map.of("key", "value"),
++                    QueryParameters.EMPTY,
++                    "\"input\":\"${input}\"",
++                    new TextEmbeddingResponseParser("$.data[*].embedding"),
++                    new RateLimitSettings(10_000)
++                ),
++                new CustomTaskSettings(Map.of("key", "test_value")),
++                chunkingSettings,
++                new CustomSecretSettings(Map.of("test_key", new SecureString("test_value".toCharArray())))
++            );
++
++            PlainActionFuture<List<ChunkedInference>> listener = new PlainActionFuture<>();
++            service.chunkedInfer(
++                model,
++                List.of(new ChunkInferenceInput(input)),
++                new HashMap<>(),
++                InputType.INTERNAL_INGEST,
++                InferenceAction.Request.DEFAULT_TIMEOUT,
++                listener
++            );
++
++            var results = listener.actionGet(TIMEOUT);
++            assertThat(results, hasSize(1));
++            assertThat(results.get(0), instanceOf(ChunkedInferenceEmbedding.class));
++
++            var embeddingResult = (ChunkedInferenceEmbedding) results.get(0);
++            assertThat(embeddingResult.chunks(), hasSize(1));
++            assertEquals(new ChunkedInference.TextOffset(0, input.length()), embeddingResult.chunks().get(0).offset());
++            assertTrue(
++                Arrays.equals(
++                    new float[] { 0.42f, -0.42f },
++                    ((TextEmbeddingFloatResults.Embedding) embeddingResult.chunks().get(0).embedding()).values()
++                )
++            );
++        }
++    }
++
++    public void testChunkedInfer_OversizedInput() throws IOException {
++        // Use a word boundary chunker with 3 words per chunk, 1 word overlap.
++        // Input has 10 words, which should split into multiple chunks.
++        try (var service = createService(threadPool, clientManager)) {
++            var chunkingSettings = new WordBoundaryChunkingSettings(3, 1);
++            String input = "one two three four five six seven eight nine ten";
++
++            var model = new CustomModel(
++                "inference_id",
++                TaskType.TEXT_EMBEDDING,
++                CustomService.NAME,
++                new CustomServiceSettings(
++                    new CustomServiceSettings.TextEmbeddingSettings(
++                        SimilarityMeasure.DOT_PRODUCT,
++                        123,
++                        456,
++                        DenseVectorFieldMapper.ElementType.FLOAT
++                    ),
++                    getUrl(webServer),
++                    Map.of("key", "value"),
++                    QueryParameters.EMPTY,
++                    "\"input\":\"${input}\"",
++                    new TextEmbeddingResponseParser("$.data[*].embedding"),
++                    new RateLimitSettings(10_000)
++                ),
++                new CustomTaskSettings(Map.of("key", "test_value")),
++                chunkingSettings,
++                new CustomSecretSettings(Map.of("test_key", new SecureString("test_value".toCharArray())))
++            );
++
++            // First, determine how many chunks the chunker creates for this input.
++            // With 3 words per chunk and 1 word overlap on 10 words, we get multiple chunks.
++            // We need to enqueue enough responses for all chunks.
++            // The word chunker produces chunks of 3 words with 1 word overlap:
++            // chunk1: "one two three" (words 0-2)
++            // chunk2: "three four five" (words 2-4)
++            // chunk3: "five six seven" (words 4-6)
++            // chunk4: "seven eight nine" (words 6-8)
++            // chunk5: "nine ten" (words 8-9)
++            // That's 5 chunks in a single batch (well under EMBEDDING_MAX_BATCH_SIZE=50).
++
++            StringBuilder embeddingsJson = new StringBuilder();
++            int numChunks = 5;
++            for (int i = 0; i < numChunks; i++) {
++                if (i > 0) embeddingsJson.append(",");
++                embeddingsJson.append("""
++                    {
++                        "object": "embedding",
++                        "index": %d,
++                        "embedding": [%f, %f]
++                    }
++                    """.formatted(i, 0.1f * (i + 1), -0.1f * (i + 1)));
++            }
++            String responseJson = """
++                {
++                  "object": "list",
++                  "data": [%s]
++                }
++                """.formatted(embeddingsJson.toString());
++
++            webServer.enqueue(new MockResponse().setResponseCode(200).setBody(responseJson));
++
++            PlainActionFuture<List<ChunkedInference>> listener = new PlainActionFuture<>();
++            service.chunkedInfer(
++                model,
++                List.of(new ChunkInferenceInput(input)),
++                new HashMap<>(),
++                InputType.INTERNAL_INGEST,
++                InferenceAction.Request.DEFAULT_TIMEOUT,
++                listener
++            );
++
++            var results = listener.actionGet(TIMEOUT);
++            assertThat(results, hasSize(1));
++            assertThat(results.get(0), instanceOf(ChunkedInferenceEmbedding.class));
++
++            var embeddingResult = (ChunkedInferenceEmbedding) results.get(0);
++            // The oversized input should be split into multiple chunks
++            assertTrue("Expected more than 1 chunk for oversized input", embeddingResult.chunks().size() > 1);
++            // The first chunk should start at 0
++            assertEquals(0, embeddingResult.chunks().get(0).offset().start());
++            // The last chunk should end at the input length
++            assertEquals(input.length(), embeddingResult.chunks().get(embeddingResult.chunks().size() - 1).offset().end());
++        }
++    }
+ }

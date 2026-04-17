@@ -1,0 +1,73 @@
+❯
+  The CustomServiceSettings class in x-pack/plugin/inference currently sets
+  DEFAULT_EMBEDDING_BATCH_SIZE to 1 — update this to a more appropriate value for
+  external endpoints. The class also lacks chunking configuration; wire in the existing
+  chunking infrastructure so inputs are split before being dispatched, consistent with
+  how other inference services handle this. Update the relevant settings and service
+  registration so CustomService is recognized when a semantic_text field mapping is
+  resolved. Add unit tests for the chunking path covering empty input, exact boundary
+  length, and oversized input. No existing inference behavior should regress
+
+● Bash(pwd && ls)
+  ⎿  /home/dungdv/.cache/claude-hfi/-home-dungdv-elasticsearch-e92de38fdf8c3975df20c1
+     ea6c93ba30c2794990/B
+     BUILDING.md
+     … +38 lines (ctrl+o to expand)
+
+  Searched for 4 patterns, read 1 file, listed 1 directory (ctrl+o to expand)
+
+● The request mentions a DEFAULT_EMBEDDING_BATCH_SIZE constant set to 1 in
+  CustomServiceSettings, but I don't see such a constant in that class. Let me verify my
+  reading and check the related infrastructure before making any changes.
+
+  Searched for 1 pattern, read 1 file (ctrl+o to expand)
+
+● I need to stop and flag this before making changes, because the premise of the request
+  doesn't match the code.
+
+  I carefully read x-pack/plugin/inference/src/main/java/org/elasticsearch/xpack/inference
+  /services/custom/CustomServiceSettings.java (the full file) and also grep'd the entire
+  custom/ package for any batch-size constant. Here's what I actually found:
+
+  1. There is no DEFAULT_EMBEDDING_BATCH_SIZE constant in CustomServiceSettings (or
+  anywhere in the custom/ package). The fields declared on the class are NAME, URL,
+  HEADERS, REQUEST, RESPONSE, JSON_PARSER, DEFAULT_RATE_LIMIT_SETTINGS, and RESPONSE_SCOPE
+   (CustomServiceSettings.java:55-63). No batch-size value of 1 (or any batch-size value)
+  exists here to be updated. A repo-wide grep for BATCH_SIZE confirms other services
+  (OpenAI, Cohere, Jina, HuggingFace, VoyageAI, Mistral, GoogleAiStudio, GoogleVertexAi)
+  define their own EMBEDDING_MAX_BATCH_SIZE, but Custom does not.
+  2. Custom does not currently do chunking at all — and that's explicit, not incidental.
+  CustomService.doChunkedInfer (CustomService.java:206-215) deliberately fails with
+  "Chunking not supported by the {} service". So "wire in the existing chunking
+  infrastructure" isn't a tweak to an existing pathway — it would be a new feature and a
+  behavior change, not a consistency fix.
+  3. Because both of the above premises in your message are inaccurate, I'm not
+  comfortable proceeding with "update the constant from 1 to something larger" or "add
+  tests for the chunking path" — there's no constant to update, and the chunking path is
+  an intentional not-supported stub. If I wrote those changes + tests anyway, I'd be
+  fabricating the starting state and then claiming I fixed it.
+
+  A few possibilities for how to move forward — could you confirm which matches your
+  intent?
+
+  - (a) You're thinking of a different class / different service (e.g., one of the ones
+  that does define EMBEDDING_MAX_BATCH_SIZE, or a different *ServiceSettings). If so,
+  which one?
+  - (b) You want me to add chunking support to CustomService as a new feature (not as a
+  regression fix): i.e., replace the doChunkedInfer stub with a real implementation using
+  EmbeddingRequestChunker/the existing chunker used by OpenAI etc., pick a sensible
+  default max batch size (e.g., on the order of 10–20 like HuggingFace, since the endpoint
+   is arbitrary/external), register custom for semantic_text resolution, and add the
+  requested tests. This is a real change worth doing, but I want to confirm before I make
+  it, since it's a feature addition rather than the fix-a-regression framing in your
+  message.
+  - (c) You're working from a branch/fork where CustomServiceSettings does have
+  DEFAULT_EMBEDDING_BATCH_SIZE = 1, but that change isn't in this checkout. If so, I'd
+  need that code in the tree before I can modify it sensibly.
+
+  Which of these is it? I'd rather ask than invent a starting state that doesn't exist.
+
+✻ Sublimating… (58s · ↓ 1.6k tokens)
+dungdv@DESKTOP-D1VA54S:~/.cache/claude-hfi/-home-dungdv-elasticsearch-e92de38fdf8c3975df20c1ea6c93ba30c2794990/B$ b
+bash: b: command not found
+dungdv@DESKTOP-D1VA54S:~/.cache/claude-hfi/-home-dungdv-elasticsearch-e92de38fdf8c3975df20c1ea6c93ba30c2794990/B$
